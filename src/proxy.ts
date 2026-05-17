@@ -1,9 +1,7 @@
 /**
- * Sketch of the proxy interface. Not yet wired into a Next.js route.
- *
- * Goal: callers send an OpenAI-shaped chat completion request, we forward
- * to the upstream provider, log latency + tokens + cost to SQLite, and
- * return the response unchanged.
+ * The proxy: callers send an OpenAI-shaped chat completion request, we
+ * forward to the upstream provider, and return the response unchanged
+ * along with a CallLog the route handler is expected to persist.
  */
 
 export type ProxyRequest = {
@@ -32,13 +30,21 @@ export type CallLog = {
   error: string | null;
 };
 
+export type ProxyResult =
+  | { ok: true; response: ProxyResponse; log: CallLog }
+  | { ok: false; status: number; body: string; log: CallLog };
+
 export async function proxyCompletion(
   req: ProxyRequest,
   opts: { route: string; upstream: string; apiKey: string }
-): Promise<{ response: ProxyResponse; log: CallLog }> {
+): Promise<ProxyResult> {
   const start = performance.now();
-  let error: string | null = null;
-  let response: ProxyResponse | null = null;
+  const baseLog = {
+    timestamp: Date.now(),
+    route: opts.route,
+    model: req.model,
+    cache_hit: false,
+  };
 
   try {
     const r = await fetch(`${opts.upstream}/v1/chat/completions`, {
@@ -49,44 +55,54 @@ export async function proxyCompletion(
       },
       body: JSON.stringify(req),
     });
-    if (!r.ok) throw new Error(`upstream ${r.status}`);
-    response = (await r.json()) as ProxyResponse;
-  } catch (e) {
-    error = e instanceof Error ? e.message : String(e);
-    throw e;
-  } finally {
     const latency_ms = Math.round(performance.now() - start);
-    // TODO: persist to SQLite (better-sqlite3) in the actual route handler
-    const log: CallLog = {
-      timestamp: Date.now(),
-      route: opts.route,
-      model: req.model,
-      latency_ms,
-      prompt_tokens: response?.usage.prompt_tokens ?? 0,
-      completion_tokens: response?.usage.completion_tokens ?? 0,
-      cost_usd: estimateCost(req.model, response?.usage),
-      cache_hit: false,
-      error,
-    };
-    // eslint-disable-next-line no-console
-    console.log("[llm-ops]", log);
-  }
 
-  if (!response) throw new Error(error ?? "no response");
-  return {
-    response,
-    log: {
-      timestamp: Date.now(),
-      route: opts.route,
-      model: req.model,
-      latency_ms: 0,
-      prompt_tokens: response.usage.prompt_tokens,
-      completion_tokens: response.usage.completion_tokens,
-      cost_usd: estimateCost(req.model, response.usage),
-      cache_hit: false,
-      error: null,
-    },
-  };
+    if (!r.ok) {
+      const body = await r.text();
+      return {
+        ok: false,
+        status: r.status,
+        body,
+        log: {
+          ...baseLog,
+          latency_ms,
+          prompt_tokens: 0,
+          completion_tokens: 0,
+          cost_usd: 0,
+          error: `upstream ${r.status}`,
+        },
+      };
+    }
+
+    const response = (await r.json()) as ProxyResponse;
+    return {
+      ok: true,
+      response,
+      log: {
+        ...baseLog,
+        latency_ms,
+        prompt_tokens: response.usage.prompt_tokens,
+        completion_tokens: response.usage.completion_tokens,
+        cost_usd: estimateCost(req.model, response.usage),
+        error: null,
+      },
+    };
+  } catch (e) {
+    const latency_ms = Math.round(performance.now() - start);
+    return {
+      ok: false,
+      status: 502,
+      body: JSON.stringify({ error: "proxy_fetch_failed" }),
+      log: {
+        ...baseLog,
+        latency_ms,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        cost_usd: 0,
+        error: e instanceof Error ? e.message : String(e),
+      },
+    };
+  }
 }
 
 // Placeholder — replace with a real lookup table per model family.
