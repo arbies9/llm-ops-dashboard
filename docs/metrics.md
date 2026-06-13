@@ -1,46 +1,68 @@
 # Metrics this dashboard reports
 
-A short spec for what each metric means and how it's computed. Keeping this
-explicit so the dashboard doesn't drift into "numbers that look smart but
-nobody can explain."
+This document defines the operational numbers shown in the app. The goal is to
+keep every chart and table explainable without turning the project into a full
+observability platform.
+
+## Windows
+
+- **Rolling 24h** - primary dashboard window. Most cards and breakdowns use
+  requests with `timestamp >= now - 24 hours`.
+- **All time** - used for the total logged-call count.
+- **Last 7 calendar days** - used for the spend trend.
 
 ## Latency
 
-- **p50_ms** — median wall-clock latency from request hitting the proxy to
-  full response returned. Excludes time spent in the caller's network.
-- **p95_ms** — 95th percentile, same window. This is the number to put in
-  SLOs; the average will lie to you.
-- **bucketing** — per (route, model) per 5-minute window.
+- **latency_ms** - wall-clock time from the proxy starting the upstream request
+  to receiving the full upstream response or error.
+- **p50_ms** - median latency in the selected window.
+- **p95_ms** - 95th percentile latency in the selected window. This is the
+  default tail-latency signal used by the dashboard readout.
+- **avg_latency_ms** - arithmetic mean latency in the selected window.
 
 ## Spend
 
-- **cost_usd** — per request, computed at log time from a model-rate table
-  (`docs/model-costs.md`, TBD). Token counts come from the upstream
-  `usage` field, not estimated.
-- **daily_burn** — sum of cost_usd in a rolling 24h window.
-- **projected_monthly** — daily_burn × 30. Not a forecast, just a
-  back-of-envelope.
+- **cost_usd** - per request cost computed at log time from upstream token
+  usage and the local model-rate table in `src/proxy.ts`.
+- **Spend in 24h** - sum of `cost_usd` over the rolling 24h window.
+- **Projected monthly** - rolling 24h spend multiplied by 30. This is a rough
+  operating-rate estimate, not a forecast.
+- **Spend trend** - daily sum of `cost_usd` for the last 7 calendar days.
+
+## Tokens
+
+- **prompt_tokens** - input tokens from the upstream `usage` object.
+- **completion_tokens** - output tokens from the upstream `usage` object.
+- **total tokens** - prompt plus completion tokens in the selected window.
+
+The dashboard does not estimate tokens locally when the upstream provider omits
+usage data.
 
 ## Cache
 
-- **hit_rate** — `cache_hits / total_requests` per route. Cache key is
-  `sha256(model + JSON.stringify(messages))`. Anything with temperature
-  > 0 bypasses cache.
-- **savings_usd** — sum of cost_usd that *would have been* incurred had
-  the cache missed. (Estimated using the avg cost of misses on that
-  route.)
+- **cache_hit** - boolean field stored on every call log.
+- **cache_hit_rate** - `cache_hits / total_requests` in the selected window.
+
+The current proxy always logs `cache_hit: false` because the cache layer has not
+been implemented yet. The schema and dashboard already reserve the metric so the
+UI does not need to change when caching lands.
 
 ## Reliability
 
-- **error_rate** — `errors / total_requests`. 4xx and 5xx from upstream
-  count; user-aborted requests do not.
-- **retry_rate** — fraction of requests that needed ≥1 retry to succeed.
-- **fallback_rate** — fraction that fell back to a secondary model after
-  retries exhausted (once v0.4 ships).
+- **error** - text field set when the upstream request fails or returns a
+  non-2xx status.
+- **error_rate** - `errored_requests / total_requests` in the selected window.
+- **Operational readout** - a lightweight status label:
+  - `Needs key` when `OPENAI_API_KEY` is missing.
+  - `Idle` when the proxy has no calls in the last 24 hours.
+  - `Watch` when error rate is at least 5% or p95 latency is at least 5000 ms.
+  - `Healthy` otherwise.
 
-## What we deliberately don't track (yet)
+## What is deliberately not tracked
 
-- Per-user / per-tenant attribution — out of scope for v1.
-- Full prompt/response payloads — privacy-hostile by default. The
-  dashboard is for ops, not debugging.
-- Distributed traces — single proxy hop only.
+- Prompt or response payloads. The dashboard is for operations, not prompt
+  debugging.
+- Per-user or per-tenant attribution.
+- Distributed traces across application services.
+- Retry and fallback rates. Those fields should be added when retry/fallback
+  behavior is implemented in the proxy.

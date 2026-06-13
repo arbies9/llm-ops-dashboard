@@ -1,89 +1,133 @@
 # llm-ops-dashboard
 
-> A tiny, opinionated dashboard for the things every LLM app eventually needs to measure: **latency, cost, cache hit rate, and error budget** — all behind a single proxy you drop in front of your model calls.
+A small local proxy and dashboard for the four LLM operations questions teams
+usually need answered first:
 
-This is the kind of artifact you ship to convince leadership that an LLM feature is healthy (or that it isn't). It's deliberately minimal — it does the four things that matter and nothing else.
+- Is the feature fast enough?
+- How much is it costing?
+- Are calls being cached?
+- Are upstream errors within budget?
 
----
+The app accepts OpenAI-shaped chat completion requests at `/api/proxy`,
+forwards them to an OpenAI-compatible upstream provider, logs compact
+operational metadata to SQLite, and renders the metrics in `/dashboard`.
+
+## What is implemented
+
+- Next.js 15 App Router application
+- `POST /api/proxy` endpoint for OpenAI-compatible chat completions
+- `GET /api/proxy` discovery response with readiness and upstream details
+- SQLite logging through `better-sqlite3`
+- Rolling 24h dashboard for calls, p50/p95 latency, spend, token volume,
+  cache hit rate, error rate, model breakdowns, route breakdowns, and recent
+  calls
+- Local-first setup with `.env.local` and a single SQLite file
+
+The proxy does not store prompts or responses. It stores route, model, latency,
+token counts, estimated cost, cache flag, and upstream error status.
 
 ## Why this exists
 
-Most teams ship an LLM feature, then spend the next quarter guessing why it feels slow or expensive. The fix isn't a new framework — it's a thin proxy that captures every call and a dashboard that answers four questions:
+Most teams can ship an LLM feature before they can explain whether it is
+healthy. This project keeps the first monitoring layer intentionally small:
+drop a proxy in front of model calls, log enough metadata to reason about
+operations, and avoid pulling in a full observability platform before the app
+needs one.
 
-1. **Is it fast?** — p50 / p95 latency per route and per model
-2. **Is it cheap?** — token cost per request, daily burn, projected monthly
-3. **Is it cached?** — hit rate by route, savings from caching
-4. **Is it reliable?** — error rate, retry rate, fallback rate
+It is not a replacement for Helicone, Langfuse, Portkey, or full distributed
+tracing. It is meant to run next to one app while you validate the operating
+shape of an LLM feature.
 
-Everything else (traces, full observability, multi-tenant analytics) is in scope for a real vendor — not for this project.
+## Architecture
 
----
-
-## Architecture (planned)
-
-```
-┌─────────────┐     ┌──────────────────┐     ┌─────────────┐
-│  Your app   │ ──▶ │   /api/proxy     │ ──▶ │  OpenAI /   │
-└─────────────┘     │  (Next.js Route) │     │  Anthropic  │
-                    └────────┬─────────┘     └─────────────┘
-                             │
-                             ▼
-                    ┌──────────────────┐
-                    │   SQLite (local) │
-                    │   logs every     │
-                    │   call: latency, │
-                    │   tokens, cost,  │
-                    │   cache_hit      │
-                    └────────┬─────────┘
-                             │
-                             ▼
-                    ┌──────────────────┐
-                    │   /dashboard     │
-                    │   (Next.js page) │
-                    │   p50/p95, $$,   │
-                    │   cache, errors  │
-                    └──────────────────┘
+```text
+Your app
+  |
+  v
+POST /api/proxy
+  |
+  | forwards request
+  v
+OpenAI-compatible provider
+  |
+  | returns response unchanged
+  v
+SQLite log: latency, tokens, cost, cache, errors
+  |
+  v
+/dashboard
 ```
 
-**Stack:** Next.js 15 (App Router) · TypeScript · SQLite (better-sqlite3) · Tailwind for the dashboard UI.
+## Local development
 
-**Why SQLite:** zero setup, fast enough for single-tenant ops work, and the schema is plain SQL so anyone can read it. Swappable later.
+Use Node 20 or newer. This repo includes an `.nvmrc` set to Node 22.
 
----
+```bash
+nvm use
+npm install
+cp .env.example .env.local
+npm run dev
+```
+
+Then open:
+
+- Overview: `http://localhost:3000`
+- Dashboard: `http://localhost:3000/dashboard`
+- Proxy endpoint: `http://localhost:3000/api/proxy`
+
+Set `OPENAI_API_KEY` in `.env.local`. `OPENAI_BASE_URL` defaults to
+`https://api.openai.com` and can point at another OpenAI-compatible provider.
+
+## Example proxy call
+
+```bash
+curl http://localhost:3000/api/proxy \
+  -H "content-type: application/json" \
+  -d '{
+    "model": "gpt-4o-mini",
+    "messages": [
+      { "role": "user", "content": "Say hello in one sentence." }
+    ]
+  }'
+```
+
+The response is returned from the upstream provider. A compact call record is
+written to SQLite and will appear in the dashboard.
+
+## Commands
+
+```bash
+npm run dev        # start the local Next.js server
+npm run build      # production build
+npm run typecheck  # TypeScript validation
+npm run lint       # currently aliases TypeScript validation
+```
+
+`next lint` is intentionally not used because this Next 15 project does not
+include an ESLint setup, and `next lint` opens an interactive migration prompt.
+
+## Project layout
+
+```text
+app/                 Next.js pages and API routes
+app/api/proxy        Proxy route handler
+lib/db.ts            SQLite schema, inserts, summaries, and breakdowns
+src/proxy.ts         Provider forwarding and cost estimation
+docs/metrics.md      Metric definitions and caveats
+```
+
+## Current limitations
+
+- Cost estimation has a small hard-coded model table in `src/proxy.ts`.
+- Cache hit logging exists in the schema, but an actual cache layer is still
+  planned.
+- Anthropic-shaped request support is not implemented yet.
+- Alerting and scheduled digests are not implemented yet.
 
 ## Roadmap
 
-- [ ] **v0.1** — proxy route accepts OpenAI-shaped chat completions, forwards, logs to SQLite
-- [ ] **v0.2** — dashboard page with p50/p95 latency + spend chart per day
-- [ ] **v0.3** — in-memory LRU cache keyed on hash(messages + model), with hit-rate metric
-- [ ] **v0.4** — Anthropic format support, model-cost lookup table, weekly digest endpoint
-- [ ] **v0.5** — alerting hook (Slack webhook) when p95 or daily spend exceeds threshold
-- [ ] **v1.0** — Dockerfile, deploy guide, one-page case study with real numbers from a sample workload
-
----
-
-## Non-goals
-
-- Multi-tenant SaaS — this is meant to run next to one app.
-- Replacing Helicone / Langfuse / Portkey at scale — use those when you outgrow this.
-- Full distributed tracing — single proxy hop only.
-
----
-
-## Local dev
-
-> Coming with v0.1. The plan:
-
-```bash
-npm install
-cp .env.example .env.local   # add OPENAI_API_KEY
-npm run dev                  # proxy + dashboard on :3000
-```
-
-Then point your app at `http://localhost:3000/api/proxy` instead of `api.openai.com`.
-
----
-
-## Status
-
-Early scaffolding. Issues and PRs welcome once v0.1 lands.
+- Add a model cost table that is easier to update.
+- Add an in-memory cache for deterministic requests and display savings.
+- Support Anthropic request/response shapes.
+- Add Slack/webhook alerting for latency, errors, and daily spend.
+- Add Docker and deployment notes.

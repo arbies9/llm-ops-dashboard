@@ -5,6 +5,7 @@ out
 *.sqlite
 *.sqlite-*
 *.db
+*.tsbuildinfo
 .DS_Store
 .claude/settings.local.json
 *.swp
